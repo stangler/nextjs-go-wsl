@@ -6,7 +6,7 @@ Next.js 16.5 の実験的機能「Go Route Handlers（`route.go`）」を WSL �
 - 参考：[route.go（公式ドキュメント）](https://nextjs.org/docs/app/api-reference/file-conventions/route-go)
 - 姉妹リポジトリ：[nextjs-wsl](https://github.com/stangler/nextjs-wsl)（同じ Next.js を TypeScript だけで進めたもの）
 - 学習の進め方：ダッシュボードのモジュール順に、1日1時間ペースを目安
-- 進捗サマリ：**2 / 14 モジュール完了**（フェーズ1 進行中）
+- 進捗サマリ：**3 / 14 モジュール完了**（フェーズ1 進行中）
 
 ---
 
@@ -434,6 +434,222 @@ curl -s -w "\nHTTP_STATUS:%{http_code}\n" http://localhost:3000/api/articles/999
 **5. 開発サーバーを止める**
 
 `Ctrl+C` で止める。
+
+### 3. ビュー・テンプレート — 2026-12-09 ✅ 完了
+
+**やったこと**
+
+- 他のフレームワークの「Blade 課題（記事一覧・記事詳細の 2 画面を共通レイアウト付きで作る）」に当たる課題を、画面は TypeScript（React）で実装。**このモジュールでは Go（`route.go`）は使っていない**
+- データは DB を使わず、`lib/articles.ts` に配列で固定（記事 3 件）
+- 共通レイアウトは `app/articles/layout.tsx`（ヘッダー・フッター付き）。`/articles` 以下の全ページに自動で適用される
+- 部品化は `components/Card.tsx`（`title` と `children` を受け取るコンポーネント）
+- 一覧は `app/articles/page.tsx`、詳細は `app/articles/[id]/page.tsx`
+- 繰り返しは `map`、条件分岐は三項演算子（記事が 0 件なら「記事なし」）
+- エスケープは、通常の `{article.body}` が**自動エスケープ**、`dangerouslySetInnerHTML` が**エスケープなし**。詳細ページに両方を並べて表示した
+- 存在しない ID は `notFound()` で 404
+- 型チェック（`pnpm exec tsc --noEmit`）とビルド（`pnpm run build`）が成功。`curl` で `/articles`（200）、`/articles/1`（200）、`/articles/99`（404）を確認
+
+**他フレームワークとの違いメモ**
+
+- **レイアウトの適用は、フォルダ配置で決まる**。`@extends` のような宣言は無く、`app/articles/layout.tsx` を置くだけで `/articles` 以下の全ページに自動で適用される（ネストレイアウト）。差し込み位置は `{children}`
+- **テンプレートエンジンは JSX（React）**。値の出力は `{x}`、繰り返しは `map`、条件分岐は三項演算子や `&&`、部品化はコンポーネント（スロットは `children`）
+- **画面は TypeScript のままで、Go では書けない**。`route.go` は API 専用で、`page` や `layout` は Go で書けない（モジュール1から変わらない）
+- 自動エスケープが基本。エスケープ解除は名前が危険を示す `dangerouslySetInnerHTML` で、信頼できる HTML にだけ使う
+- 動的ルートの `params` は **Promise**。`await params` してから使う。`generateStaticParams` で、プリレンダリング用のパラメータを指定する
+- リンクは `<Link href="...">` に URL を直接書く（ルート名の仕組みは無い）。URL を変えるときは、リンクを全部直す
+- この課題の記事データは `lib/articles.ts` で、モジュール2の Go の API（`/api/articles`）とは**つながっていない**。画面から Go の API を呼ぶ形は、後のモジュールで扱う
+
+**フレームワーク比較（ビュー・テンプレート）**
+
+| 項目 | Laravel Go | Next.js + Go |
+| --- | --- | --- |
+| テンプレートエンジン | Go 標準 `html/template`（Inertia + React と併用） | JSX（React） |
+| 画面を書く言語 | Go（`resources/views/*.html`） | TypeScript（`app/**/page.tsx`） |
+| 共通レイアウトの適用 | 子ビューで `{{template "layouts.app" .}}` と書く | `layout.tsx` を置くだけで自動適用 |
+| 差し込み位置 | `{{block "content" .}}{{end}}` | `{children}` |
+| 出力（自動エスケープ） | `{{.X}}` | `{x}` |
+| エスケープ解除 | `template.HTML` 型で渡す | `dangerouslySetInnerHTML` |
+| 繰り返し | `{{range}}` | `map` |
+| 条件分岐 | `{{if}}` | 三項演算子 / `&&` |
+| 部品化 | `components/card.html` | コンポーネント（`Card.tsx`） |
+| リンク | `{{route "articles.show" "article" .ID}}` | `<Link href>`（URL を直接書く） |
+| 404 | `web.Abort(http.StatusNotFound)` | `notFound()` |
+
+**つまずいた点・注意点**
+
+- 特になし。Tailwind の設定（`@tailwindcss/postcss` と `postcss.config.mjs`）は、モジュール1で足してあったので、スタイルは最初から効いた
+- `pnpm run build` で `Experiments (use with caution): ✓ goRoutes` の警告が出る。Go Route Handlers が実験的機能であることの表示で、エラーではない
+- モジュール2の `app/api/articles/` は、モジュール3の作業開始時点では**未追跡のまま**だった（README のコミットだけが先に済んでいた）。そのため、モジュール3のコミットの前に、モジュール2のコードを別コミット（`00c7d92`）に分けて入れた
+- 詳細ページの `dangerouslySetInnerHTML` は、今回は固定データなので安全。ユーザー入力を出すと XSS の原因になるので、信頼できる HTML にだけ使う
+- バージョン：Next.js 16.5.0 / React 19.3.1 / Tailwind CSS 4.3.3 / `@tailwindcss/postcss` ^4.3.5
+
+#### 手を動かす課題：記事一覧・詳細を共通レイアウト付きで作る
+
+**1. `lib/articles.ts`（記事データ）を作る**
+
+```ts
+export type Article = {
+  id: number;
+  title: string;
+  body: string;
+};
+
+export const articles: Article[] = [
+  { id: 1, title: "レイアウトの基本", body: "ネストレイアウトは <strong>layout.tsx</strong> を使う" },
+  { id: 2, title: "コンポーネント", body: "<em>Card</em> と children で部品化" },
+  { id: 3, title: "条件分岐と繰り返し", body: "map と三項演算子で繰り返しと分岐" },
+];
+
+export function findArticle(id: number): Article | undefined {
+  return articles.find((article) => article.id === id);
+}
+```
+
+**2. `components/Card.tsx`（部品）を作る**
+
+```tsx
+import type { ReactNode } from "react";
+
+type CardProps = {
+  title: string;
+  children: ReactNode;
+};
+
+export default function Card({ title, children }: CardProps) {
+  return (
+    <div className="rounded-lg border border-gray-300 p-4">
+      <h2 className="mb-2 text-xl font-bold">{title}</h2>
+      <div>{children}</div>
+    </div>
+  );
+}
+```
+
+**3. `app/articles/layout.tsx`（共通レイアウト）を作る**
+
+```tsx
+import Link from "next/link";
+import type { ReactNode } from "react";
+
+export default function ArticlesLayout({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex min-h-screen flex-col">
+      <header className="bg-black px-6 py-3">
+        <Link href="/articles" className="font-bold text-white">
+          Articles
+        </Link>
+      </header>
+      <main className="mx-auto w-full max-w-2xl flex-1 px-4 py-6">{children}</main>
+      <footer className="p-6 text-center text-gray-500">nextjs-go-wsl</footer>
+    </div>
+  );
+}
+```
+
+**4. `app/articles/page.tsx`（一覧）を作る**
+
+```tsx
+import Link from "next/link";
+
+import { articles } from "@/lib/articles";
+
+export const metadata = {
+  title: "記事一覧",
+};
+
+export default function ArticlesIndexPage() {
+  return (
+    <>
+      <h1 className="mb-4 text-2xl font-bold">記事一覧</h1>
+      {articles.length === 0 ? (
+        <p>記事なし</p>
+      ) : (
+        <ul className="list-disc pl-6">
+          {articles.map((article) => (
+            <li key={article.id}>
+              <Link href={`/articles/${article.id}`} className="text-blue-600 underline">
+                {article.title}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+```
+
+**5. `app/articles/[id]/page.tsx`（詳細）を作る**
+
+```tsx
+import Link from "next/link";
+import { notFound } from "next/navigation";
+
+import Card from "@/components/Card";
+import { articles, findArticle } from "@/lib/articles";
+
+export async function generateStaticParams() {
+  return articles.map((article) => ({ id: String(article.id) }));
+}
+
+interface ArticlesShowPageProps {
+  params: Promise<{
+    id: string;
+  }>;
+}
+
+export default async function ArticlesShowPage({ params }: ArticlesShowPageProps) {
+  const { id } = await params;
+  const article = findArticle(Number(id));
+
+  if (!article) {
+    notFound();
+  }
+
+  return (
+    <>
+      <Card title={article.title}>
+        <p dangerouslySetInnerHTML={{ __html: article.body }} />
+        <p>エスケープ表示: {article.body}</p>
+      </Card>
+      <p className="mt-4">
+        <Link href="/articles" className="text-blue-600 underline">
+          一覧へ戻る
+        </Link>
+      </p>
+    </>
+  );
+}
+```
+
+**6. 型チェックとビルドを確認する**
+
+```bash
+pnpm exec tsc --noEmit
+pnpm run build
+```
+
+どちらもエラーなく終われば成功（ビルドでは `✓ goRoutes` の実験的機能の表示が出る）。
+
+**7. 開発サーバーを起動して `curl` で確認する**
+
+```bash
+pnpm run dev
+```
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles
+curl -s http://localhost:3000/articles | grep -o 'href="/articles/[0-9]*"'
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles/1
+curl -s http://localhost:3000/articles/1 | grep -o '<strong>layout.tsx</strong>\|&lt;strong&gt;layout.tsx&lt;/strong&gt;'
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles/99
+```
+
+期待する結果は、`/articles` が `200` で記事 3 件のリンクとヘッダー・フッターがあること、`/articles/1` が `200` でエスケープなし（`<strong>` がタグのまま）とエスケープ表示（`&lt;strong&gt;`）の両方があること、`/articles/99` が `404`。
+
+**8. 開発サーバーを止める**
+
+`Ctrl+C` で止める。止まらないときは、`ss -ltnp` で `:3000` を握っているプロセスの PID を確認して `kill` する。
 
 ---
 
