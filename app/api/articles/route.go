@@ -2,34 +2,16 @@ package route
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
-	"strconv"
 	"strings"
-	"sync"
+	"time"
 	"unicode/utf8"
+
+	"nextjs-go-wsl/internal/articlestore"
 )
-
-type Article struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
-}
-
-type articleInput struct {
-	Title string `json:"title"`
-	Body  string `json:"body"`
-}
 
 type validationErrors map[string][]string
-
-var (
-	articlesMu sync.Mutex
-	nextID     = 3
-	articles   = []Article{
-		{ID: "1", Title: "First Article", Body: "Hello from Go route handler"},
-		{ID: "2", Title: "Second Article", Body: "Routing module practice"},
-	}
-)
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -37,9 +19,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// validateArticle checks the input and returns messages per field.
-// Length is counted in characters (runes), not bytes.
-func validateArticle(input articleInput) validationErrors {
+func validateInput(input articlestore.Input) (validationErrors, *time.Time) {
 	errs := validationErrors{}
 
 	title := strings.TrimSpace(input.Title)
@@ -53,40 +33,64 @@ func validateArticle(input articleInput) validationErrors {
 		errs["body"] = append(errs["body"], "本文は必須です")
 	}
 
-	return errs
+	pubAt, err := articlestore.ParsePublishedAtForCreate(input.PublishedAt)
+	if err != nil {
+		if errors.Is(err, articlestore.ErrInvalidPublished) {
+			errs["published_at"] = append(errs["published_at"], "公開日時の形式が正しくありません")
+		} else {
+			errs["published_at"] = append(errs["published_at"], "公開日時の形式が正しくありません")
+		}
+	}
+
+	return errs, pubAt
 }
 
 func GET(w http.ResponseWriter, r *http.Request) {
-	articlesMu.Lock()
-	snapshot := make([]Article, len(articles))
-	copy(snapshot, articles)
-	articlesMu.Unlock()
+	store, err := articlestore.Default()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
 
-	writeJSON(w, http.StatusOK, snapshot)
+	onlyPublished := r.URL.Query().Get("all") != "1"
+	list, err := store.List(time.Now().UTC(), onlyPublished)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list articles"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, list)
 }
 
 func POST(w http.ResponseWriter, r *http.Request) {
-	var input articleInput
+	var input articlestore.Input
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
 
-	if errs := validateArticle(input); len(errs) > 0 {
+	errs, pubAt := validateInput(input)
+	if len(errs) > 0 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"errors": errs})
 		return
 	}
 
-	articlesMu.Lock()
-	id := strconv.Itoa(nextID)
-	nextID++
-	created := Article{
-		ID:    id,
-		Title: strings.TrimSpace(input.Title),
-		Body:  strings.TrimSpace(input.Body),
+	store, err := articlestore.Default()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
 	}
-	articles = append(articles, created)
-	articlesMu.Unlock()
+
+	created, err := store.Create(
+		strings.TrimSpace(input.Title),
+		strings.TrimSpace(input.Body),
+		pubAt,
+		time.Now().UTC(),
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create article"})
+		return
+	}
 
 	writeJSON(w, http.StatusCreated, created)
 }
