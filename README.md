@@ -6,7 +6,7 @@ Next.js 16.5 の実験的機能「Go Route Handlers（`route.go`）」を WSL �
 - 参考：[route.go（公式ドキュメント）](https://nextjs.org/docs/app/api-reference/file-conventions/route-go)
 - 姉妹リポジトリ：[nextjs-wsl](https://github.com/stangler/nextjs-wsl)（同じ Next.js を TypeScript だけで進めたもの）
 - 学習の進め方：ダッシュボードのモジュール順に、1日1時間ペースを目安
-- 進捗サマリ：**4 / 14 モジュール完了**（フェーズ1 進行中）
+- 進捗サマリ：**5 / 14 モジュール完了**（フェーズ1 進行中）
 
 ---
 
@@ -1051,6 +1051,1267 @@ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles/new
 **8. 開発サーバーを止める**
 
 `Ctrl+C` で止める。止まらないときは、`ss -ltnp` で `:3000` を握っているプロセスの PID を確認して `kill` する。
+
+### 5. モデルと公開スコープ — 2026-12-10 ✅ 完了
+
+**やったこと**
+
+- 他のフレームワークの「Eloquent 基礎（Article モデルを DB に保存し、公開済みだけを取り出すスコープを書く）」課題に当たる課題を、**保存と検索は Go、画面は TypeScript** で実装
+- 記事を **SQLite**（`modernc.org/sqlite`、cgo 不要）に保存。保存先は `data/app.db`（環境変数 `ARTICLES_DB_PATH` で変更可。`.gitignore` に `data/` を追加）
+- 共通の保存処理を `internal/articlestore/` パッケージに切り出し、`app/api/articles/route.go` と `app/api/articles/[id]/route.go` の**両方がここを使う**（モジュール2・4の「記事データが別変数で共有されない」を解消）
+- テーブル `articles`：`id`（自動採番）、`title`、`body`、`published_at`（NULL 可）、`created_at`、`updated_at`。日時は UTC の Unix 秒で保存
+- **公開スコープ**：`published_at IS NOT NULL AND published_at <= now`。`now` は引数で渡し、現在時刻ちょうどは含み、1秒後は含まない。公開済みの一覧は `published_at` の新しい順
+- **マスアサインメント対策**：受け取るのは `Input` 構造体（`title` / `body` / `published_at`）だけ。JSON に `id` や `created_at` が混ざっても、エラーにせず無視する（`DisallowUnknownFields` は使わない）。`id` は自動採番、`created_at` / `updated_at` はサーバー側で設定
+- `published_at` の扱い：作成で省略または `null` なら未公開。更新で省略なら現在値を保持、`null` なら未公開に戻す、日時文字列（RFC3339）ならその値。形式が不正なら `422` と `{"errors":{"published_at":["公開日時の形式が正しくありません"]}}`
+- API：`GET /api/articles`（公開済みのみ。`?all=1` で全件、`id` の降順）、`GET /api/articles/:id`（公開済みのみ。`?all=1` で状態を問わず）、`POST`（作成）、`PUT`（更新）、`DELETE`（削除）。存在しない id は `404`。モジュール4の検証（`title`・`body`）は POST と PUT の両方に適用
+- 画面を Go の API につないだ（`lib/articles.ts` はハードコードの配列から `fetch` に変更）
+  - `/articles`：公開済み一覧。`filter` で「本文30文字以上の記事」の件数を表示
+  - `/articles/[id]`：詳細。公開前や存在しない id は 404。本文は通常出力（自動エスケープ）に変更
+  - `/articles/admin`（新規）：全件の管理一覧。公開状態のバッジ（公開中 / 公開予定 / 未公開）と編集リンク
+  - `/articles/new`：公開日時の入力欄を追加
+  - `/articles/[id]/edit`（新規）：更新と削除
+- テスト（`internal/articlestore/store_test.go`）：3つのテスト関数で、CRUD と日時、公開スコープと並び順、マスアサインメントと `published_at` の遷移を確認。`go test ./...`、`gofmt`、`go vet`、`pnpm run lint`、`pnpm run build` が成功
+- 確認：`curl`（下記）→ ブラウザで「作成 → 公開表示 → 管理一覧のバッジ → 編集 → 更新 → 削除」→ 開発サーバーを停止し、確認用の記事を削除
+
+**他フレームワークとの違いメモ**
+
+- **ORM は無く、SQL を自分で書く**。`database/sql` に SQL 文を渡し、結果を `Scan` で構造体に詰める。Laravel の `Article::where(...)` のような書き方は無い
+- **スコープは関数で作る**。Laravel の `scopePublished` に当たるものは、`WHERE published_at IS NOT NULL AND published_at <= ?` を持つメソッド（`List` / `Find` の `onlyPublished`）。`now` を引数にすると、テストで時刻を固定できる
+- **マスアサインメント対策は、入力用の構造体を分けるだけ**。`$fillable` のような宣言は無く、`Input` に載せたフィールドしか読まない。Go の `json.Decoder` は、構造体に無いキーを黙って捨てる
+- **`created_at` / `updated_at` は自動ではない**。`Create` と `Update` の中で自分で設定する。設定し忘れると、画面から作った記事だけ日時が欠ける
+- **共通コードは `internal/` に置く**。`route.go` のパッケージ（`package route`）はディレクトリごとに別なので、変数を共有するには、別パッケージ（`nextjs-go-wsl/internal/articlestore`）に切り出して import する。import のためには `go.mod` のモジュール名（`nextjs-go-wsl`）が使われる
+- **画面から API を呼ぶには、ベース URL が要る**。Server Component の `fetch` は絶対 URL が必要なので、`API_BASE_URL`（未設定なら `http://localhost:3000`）を使う
+- **リクエストごとに取得するページは、`connection()` と `Suspense` で動的にする**。ビルド時にデータを取りに行かせないため。`generateStaticParams` は外した
+- **ブラウザの `datetime-local` の値には、タイムゾーンが無い**。送る前に `toISOString()` で変換し、空なら `null` を送る（未公開に戻せる）。編集画面の初期値は、ブラウザのローカル時刻の `YYYY-MM-DDTHH:mm` に変換して欄に入れる
+
+**フレームワーク比較（モデルと公開スコープ）**
+
+| 項目 | Laravel Go | Next.js + Go |
+| --- | --- | --- |
+| モデル | 素の構造体（`models.Article`）+ マイグレーション | 素の構造体（`articlestore.Article`）+ `CREATE TABLE IF NOT EXISTS` |
+| 保存の書き方 | `db.Table("articles").InsertGetID(...)` | `database/sql` の `Exec` に SQL を渡す |
+| DB | SQLite（`bootstrap/app.go` にドライバを足す） | SQLite（`modernc.org/sqlite` を `go get`） |
+| 公開済みスコープ | `models.Published(now)` | `List` / `Find` の `onlyPublished`（`now` は引数） |
+| 許可する属性 | 入力構造体 + 値を自分で組み立てる | 入力構造体 `Input`（それ以外のキーは無視） |
+| 更新で `published_at` が省略されたとき | `validation.Sometimes[T]` で保持 | `json.RawMessage` で「省略」と `null` を区別し、省略なら保持 |
+| `created_at` / `updated_at` | 自動ではない（`Store` / `Update` で設定） | 自動ではない（`Create` / `Update` で設定） |
+| 画面 | Inertia + React | Next.js の React（API を `fetch`） |
+| テスト | `go test ./...` | `go test ./...`（`internal/articlestore` だけ。`route.go` は単体では動かない） |
+
+**つまずいた点・注意点**
+
+- WSL の端末に複数行をまとめて貼り付けると、`cat <<'EOF'` が途中で途切れた。`printf '%s\n'` による1行コマンドに切り替えて対処した
+- `app/articles/admin/page.tsx` で ESLint のエラー（`react-hooks/purity`）が出た。レンダー中の `Date.now()` が原因なので、データ取得の関数（`loadAdminData()`）の中へ移して解消した
+- `pnpm run dev` を止めても、`next-server` の子プロセスがポート 3000 を握ったままだった。`ss -ltnp` で子の PID を確認して `kill` し、解放を確認した
+- 画面の `lib/articles.ts` と Go の API がつながったので、モジュール3〜4の注意点（フォームで保存した記事が `/articles` に出ない、`POST` した記事が `GET /api/articles/:id` で見えない）は、解消した。記事は DB にあり、開発サーバーを再起動しても消えない
+- `created_at` / `updated_at` は、JSON では RFC3339 ではなく **Unix 秒の整数**で返る。`published_at` は RFC3339 の文字列または `null`
+- `Update` は、同じ秒に2回更新されても `updated_at` が進むよう、現在値以下なら現在値 + 1 にしている
+- `PUT` の検証は、`route.go`（`validateInput`）と `[id]/route.go`（`validateUpdateInput`）に、それぞれ書いてある（`package route` が別のため、そのまま共有できない）。ルールを変えるときは両方を直す
+- `go.mod` では、`modernc.org/sqlite` が `// indirect` の表記になっている。ビルドとテストは通っている
+- 公開前の記事は、`/articles/[id]` では 404。編集と管理一覧は、`?all=1` で取得する
+- `ArticleForm` は、保存に成功すると「記事を保存しました」の表示に切り替わる（モジュール4と同じ）。続けて作成するには、ページを開き直す
+- `app/articles/new/ArticleForm.tsx`・`app/articles/[id]/edit/EditForm.tsx`・`app/articles/admin/page.tsx` は、コミットされたコードが1行に詰めた書き方になっている。動作は同じ
+- `curl` の確認では、不正な `published_at` と空送信の `422`、作成・一覧・`?all=1`・更新（`published_at: null` で未公開に戻す）・削除を確認した。タイトル 101 文字、存在しない id の `404`、`id` を混ぜた POST が成功するケースは、`curl` では記録していない（マスアサインメントはユニットテストで確認）
+- `pnpm run build` で `✓ goRoutes` の実験的機能の警告が出る（エラーではない）
+
+#### 手を動かす課題：記事を SQLite に保存し、公開スコープを作る
+
+**1. SQLite のドライバを取得し、`.gitignore` に `data/` を足す**
+
+```bash
+go get modernc.org/sqlite
+```
+
+`.gitignore` の末尾に追加する。
+
+```
+# sqlite database
+data/
+```
+
+**2. `internal/articlestore/store.go` を作る**
+
+```go
+package articlestore
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound         = errors.New("article not found")
+	ErrInvalidPublished = errors.New("invalid published_at")
+)
+
+type Article struct {
+	ID          int64      `json:"id"`
+	Title       string     `json:"title"`
+	Body        string     `json:"body"`
+	PublishedAt *time.Time `json:"published_at"`
+	CreatedAt   int64      `json:"created_at"`
+	UpdatedAt   int64      `json:"updated_at"`
+}
+
+type Input struct {
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	PublishedAt json.RawMessage `json:"published_at"`
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+var (
+	defaultOnce  sync.Once
+	defaultStore *Store
+	defaultErr   error
+)
+
+func Default() (*Store, error) {
+	defaultOnce.Do(func() {
+		dbPath := os.Getenv("ARTICLES_DB_PATH")
+		if strings.TrimSpace(dbPath) == "" {
+			dbPath = filepath.Join("data", "app.db")
+		}
+		defaultStore, defaultErr = Open(dbPath)
+	})
+	return defaultStore, defaultErr
+}
+
+func Open(path string) (*Store, error) {
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		dir := filepath.Dir(path)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create db directory: %w", err)
+			}
+		}
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	const schema = `
+CREATE TABLE IF NOT EXISTS articles (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	published_at INTEGER,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create articles table: %w", err)
+	}
+
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func ParsePublishedAtForCreate(raw json.RawMessage) (*time.Time, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return nil, ErrInvalidPublished
+	}
+	t, err := parseRFC3339(str)
+	if err != nil {
+		return nil, ErrInvalidPublished
+	}
+	return &t, nil
+}
+
+// ParsePublishedAtForUpdate returns:
+// - changed=false: published_at omitted in JSON -> keep existing value
+// - changed=true, val=nil: published_at explicitly null -> unpublish
+// - changed=true, val!=nil: published_at set to parsed RFC3339 time
+func ParsePublishedAtForUpdate(raw json.RawMessage) (val *time.Time, changed bool, err error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	if trimmed == "null" {
+		return nil, true, nil
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return nil, false, ErrInvalidPublished
+	}
+	t, err := parseRFC3339(str)
+	if err != nil {
+		return nil, false, ErrInvalidPublished
+	}
+	return &t, true, nil
+}
+
+func parseRFC3339(s string) (time.Time, error) {
+	if strings.TrimSpace(s) == "" {
+		return time.Time{}, ErrInvalidPublished
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+func scanArticle(row *sql.Row) (Article, error) {
+	var (
+		a           Article
+		publishedAt sql.NullInt64
+	)
+	if err := row.Scan(&a.ID, &a.Title, &a.Body, &publishedAt, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Article{}, ErrNotFound
+		}
+		return Article{}, err
+	}
+	if publishedAt.Valid {
+		t := time.Unix(publishedAt.Int64, 0).UTC()
+		a.PublishedAt = &t
+	}
+	return a, nil
+}
+
+func scanArticleRow(rows *sql.Rows) (Article, error) {
+	var (
+		a           Article
+		publishedAt sql.NullInt64
+	)
+	if err := rows.Scan(&a.ID, &a.Title, &a.Body, &publishedAt, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		return Article{}, err
+	}
+	if publishedAt.Valid {
+		t := time.Unix(publishedAt.Int64, 0).UTC()
+		a.PublishedAt = &t
+	}
+	return a, nil
+}
+
+func (s *Store) List(now time.Time, onlyPublished bool) ([]Article, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if onlyPublished {
+		nowUnix := now.UTC().Unix()
+		const q = `
+SELECT id, title, body, published_at, created_at, updated_at
+FROM articles
+WHERE published_at IS NOT NULL AND published_at <= ?
+ORDER BY published_at DESC, id DESC`
+		rows, err = s.db.Query(q, nowUnix)
+	} else {
+		const q = `
+SELECT id, title, body, published_at, created_at, updated_at
+FROM articles
+ORDER BY id DESC`
+		rows, err = s.db.Query(q)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list articles: %w", err)
+	}
+	defer rows.Close()
+
+	list := make([]Article, 0)
+	for rows.Next() {
+		a, err := scanArticleRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan article: %w", err)
+		}
+		list = append(list, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate articles: %w", err)
+	}
+	return list, nil
+}
+
+func (s *Store) Find(id int64, now time.Time, onlyPublished bool) (Article, error) {
+	if onlyPublished {
+		nowUnix := now.UTC().Unix()
+		const q = `
+SELECT id, title, body, published_at, created_at, updated_at
+FROM articles
+WHERE id = ? AND published_at IS NOT NULL AND published_at <= ?`
+		return scanArticle(s.db.QueryRow(q, id, nowUnix))
+	}
+	const q = `
+SELECT id, title, body, published_at, created_at, updated_at
+FROM articles
+WHERE id = ?`
+	return scanArticle(s.db.QueryRow(q, id))
+}
+
+func (s *Store) Create(title, body string, publishedAt *time.Time, now time.Time) (Article, error) {
+	nowUnix := now.UTC().Unix()
+	var pubUnix sql.NullInt64
+	if publishedAt != nil {
+		pubUnix = sql.NullInt64{Int64: publishedAt.UTC().Unix(), Valid: true}
+	}
+
+	const q = `
+INSERT INTO articles (title, body, published_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)`
+	res, err := s.db.Exec(q, title, body, pubUnix, nowUnix, nowUnix)
+	if err != nil {
+		return Article{}, fmt.Errorf("insert article: %w", err)
+	}
+
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Article{}, fmt.Errorf("last insert id: %w", err)
+	}
+
+	return s.Find(id, now, false)
+}
+
+func (s *Store) Update(id int64, title, body string, hasPublished bool, publishedAt *time.Time, now time.Time) (Article, error) {
+	current, err := s.Find(id, now, false)
+	if err != nil {
+		return Article{}, err
+	}
+
+	var pubUnix sql.NullInt64
+	if hasPublished {
+		if publishedAt != nil {
+			pubUnix = sql.NullInt64{Int64: publishedAt.UTC().Unix(), Valid: true}
+		}
+	} else if current.PublishedAt != nil {
+		pubUnix = sql.NullInt64{Int64: current.PublishedAt.UTC().Unix(), Valid: true}
+	}
+
+	updatedUnix := now.UTC().Unix()
+	if updatedUnix <= current.UpdatedAt {
+		updatedUnix = current.UpdatedAt + 1
+	}
+
+	const q = `
+UPDATE articles
+SET title = ?, body = ?, published_at = ?, updated_at = ?
+WHERE id = ?`
+	if _, err := s.db.Exec(q, title, body, pubUnix, updatedUnix, id); err != nil {
+		return Article{}, fmt.Errorf("update article: %w", err)
+	}
+
+	return s.Find(id, now, false)
+}
+
+func (s *Store) Delete(id int64) error {
+	const q = `DELETE FROM articles WHERE id = ?`
+	res, err := s.db.Exec(q, id)
+	if err != nil {
+		return fmt.Errorf("delete article: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+```
+
+**3. `internal/articlestore/store_test.go` を作る**
+
+```go
+package articlestore
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q) failed: %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+	return store
+}
+
+func TestCRUDAndTimestamps(t *testing.T) {
+	store := newTestStore(t)
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	pubTime := baseNow.Add(-1 * time.Hour)
+
+	created, err := store.Create("初版タイトル", "初版本文", &pubTime, baseNow)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if created.ID == 0 {
+		t.Fatalf("expected non-zero ID, got %d", created.ID)
+	}
+	if created.CreatedAt == 0 || created.UpdatedAt == 0 {
+		t.Fatalf("expected non-zero created_at and updated_at, got created=%d updated=%d", created.CreatedAt, created.UpdatedAt)
+	}
+	if created.PublishedAt == nil || !created.PublishedAt.Equal(pubTime) {
+		t.Fatalf("expected PublishedAt=%v, got %v", pubTime, created.PublishedAt)
+	}
+
+	found, err := store.Find(created.ID, baseNow, false)
+	if err != nil {
+		t.Fatalf("Find failed: %v", err)
+	}
+	if found.Title != "初版タイトル" || found.Body != "初版本文" {
+		t.Fatalf("unexpected found article: %+v", found)
+	}
+
+	laterNow := baseNow.Add(10 * time.Minute)
+	updated, err := store.Update(created.ID, "更新後タイトル", "更新後本文", false, nil, laterNow)
+	if err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	if updated.Title != "更新後タイトル" || updated.Body != "更新後本文" {
+		t.Fatalf("unexpected updated article: %+v", updated)
+	}
+	if updated.UpdatedAt <= created.UpdatedAt {
+		t.Fatalf("expected updated_at to advance: created.UpdatedAt=%d, updated.UpdatedAt=%d", created.UpdatedAt, updated.UpdatedAt)
+	}
+	if updated.PublishedAt == nil || !updated.PublishedAt.Equal(pubTime) {
+		t.Fatalf("expected PublishedAt preserved (%v), got %v", pubTime, updated.PublishedAt)
+	}
+
+	if err := store.Delete(created.ID); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	_, err = store.Find(created.ID, baseNow, false)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestPublishedScopeAndOrdering(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	pastOlder := now.Add(-2 * time.Hour)
+	pastNewer := now.Add(-1 * time.Hour)
+	exactNow := now
+	oneSecLater := now.Add(1 * time.Second)
+	future := now.Add(2 * time.Hour)
+
+	aPastOlder, err := store.Create("過去（古い）", "body", &pastOlder, now)
+	if err != nil {
+		t.Fatalf("create pastOlder: %v", err)
+	}
+	aPastNewer, err := store.Create("過去（新しい）", "body", &pastNewer, now)
+	if err != nil {
+		t.Fatalf("create pastNewer: %v", err)
+	}
+	aExactNow, err := store.Create("現在ちょうど", "body", &exactNow, now)
+	if err != nil {
+		t.Fatalf("create exactNow: %v", err)
+	}
+	_, err = store.Create("1秒後", "body", &oneSecLater, now)
+	if err != nil {
+		t.Fatalf("create oneSecLater: %v", err)
+	}
+	_, err = store.Create("未来", "body", &future, now)
+	if err != nil {
+		t.Fatalf("create future: %v", err)
+	}
+	_, err = store.Create("未公開", "body", nil, now)
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+
+	published, err := store.List(now, true)
+	if err != nil {
+		t.Fatalf("List(onlyPublished=true) failed: %v", err)
+	}
+
+	// Expected order: exactNow (12:00:00), pastNewer (11:00:00), pastOlder (10:00:00).
+	// 1s later, future, and nil must be excluded.
+	if len(published) != 3 {
+		t.Fatalf("expected 3 published articles, got %d (%+v)", len(published), published)
+	}
+	if published[0].ID != aExactNow.ID {
+		t.Fatalf("expected first to be exactNow (ID=%d), got ID=%d (%s)", aExactNow.ID, published[0].ID, published[0].Title)
+	}
+	if published[1].ID != aPastNewer.ID {
+		t.Fatalf("expected second to be pastNewer (ID=%d), got ID=%d (%s)", aPastNewer.ID, published[1].ID, published[1].Title)
+	}
+	if published[2].ID != aPastOlder.ID {
+		t.Fatalf("expected third to be pastOlder (ID=%d), got ID=%d (%s)", aPastOlder.ID, published[2].ID, published[2].Title)
+	}
+
+	all, err := store.List(now, false)
+	if err != nil {
+		t.Fatalf("List(onlyPublished=false) failed: %v", err)
+	}
+	if len(all) != 6 {
+		t.Fatalf("expected 6 total articles, got %d", len(all))
+	}
+}
+
+func TestMassAssignmentAndPublishedAtTransitions(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	rawPayload := []byte(`{
+		"id": 9999,
+		"created_at": 1,
+		"updated_at": 1,
+		"title": "マスアサインメント検証",
+		"body": "本文テキスト",
+		"published_at": "2026-12-10T11:30:00Z"
+	}`)
+
+	var input Input
+	if err := json.NewDecoder(bytes.NewReader(rawPayload)).Decode(&input); err != nil {
+		t.Fatalf("decode input: %v", err)
+	}
+
+	pubAt, err := ParsePublishedAtForCreate(input.PublishedAt)
+	if err != nil {
+		t.Fatalf("ParsePublishedAtForCreate: %v", err)
+	}
+
+	created, err := store.Create(input.Title, input.Body, pubAt, now)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID == 9999 {
+		t.Fatalf("expected auto-increment ID instead of 9999")
+	}
+	if created.CreatedAt == 1 || created.UpdatedAt == 1 {
+		t.Fatalf("expected server-set timestamps instead of 1, got created=%d updated=%d", created.CreatedAt, created.UpdatedAt)
+	}
+	if created.PublishedAt == nil || !created.PublishedAt.Equal(time.Date(2026, 12, 10, 11, 30, 0, 0, time.UTC)) {
+		t.Fatalf("unexpected PublishedAt: %v", created.PublishedAt)
+	}
+
+	// Update omitting published_at -> keep existing published_at
+	rawOmitPub := []byte(`{"title": "タイトルのみ更新", "body": "本文テキスト"}`)
+	var inputOmit Input
+	if err := json.NewDecoder(bytes.NewReader(rawOmitPub)).Decode(&inputOmit); err != nil {
+		t.Fatalf("decode omit input: %v", err)
+	}
+	pubVal, hasPub, err := ParsePublishedAtForUpdate(inputOmit.PublishedAt)
+	if err != nil || hasPub {
+		t.Fatalf("expected hasPub=false, nil err; got hasPub=%v err=%v", hasPub, err)
+	}
+	updatedKeep, err := store.Update(created.ID, inputOmit.Title, inputOmit.Body, hasPub, pubVal, now.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("Update keep: %v", err)
+	}
+	if updatedKeep.PublishedAt == nil || !updatedKeep.PublishedAt.Equal(*created.PublishedAt) {
+		t.Fatalf("expected published_at preserved (%v), got %v", created.PublishedAt, updatedKeep.PublishedAt)
+	}
+
+	// Update with explicit null published_at -> unpublish (nil)
+	rawNullPub := []byte(`{"title": "非公開化", "body": "本文テキスト", "published_at": null}`)
+	var inputNull Input
+	if err := json.NewDecoder(bytes.NewReader(rawNullPub)).Decode(&inputNull); err != nil {
+		t.Fatalf("decode null input: %v", err)
+	}
+	pubValNull, hasPubNull, err := ParsePublishedAtForUpdate(inputNull.PublishedAt)
+	if err != nil || !hasPubNull || pubValNull != nil {
+		t.Fatalf("expected hasPub=true, val=nil; got hasPub=%v val=%v err=%v", hasPubNull, pubValNull, err)
+	}
+	updatedUnpub, err := store.Update(created.ID, inputNull.Title, inputNull.Body, hasPubNull, pubValNull, now.Add(10*time.Minute))
+	if err != nil {
+		t.Fatalf("Update unpublish: %v", err)
+	}
+	if updatedUnpub.PublishedAt != nil {
+		t.Fatalf("expected PublishedAt to be nil after null update, got %v", updatedUnpub.PublishedAt)
+	}
+}
+```
+
+**4. `app/api/articles/route.go` を書き換える（全文）**
+
+```go
+package route
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"nextjs-go-wsl/internal/articlestore"
+)
+
+type validationErrors map[string][]string
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func validateInput(input articlestore.Input) (validationErrors, *time.Time) {
+	errs := validationErrors{}
+
+	title := strings.TrimSpace(input.Title)
+	if title == "" {
+		errs["title"] = append(errs["title"], "タイトルは必須です")
+	} else if utf8.RuneCountInString(title) > 100 {
+		errs["title"] = append(errs["title"], "タイトルは100文字以内で入力してください")
+	}
+
+	if strings.TrimSpace(input.Body) == "" {
+		errs["body"] = append(errs["body"], "本文は必須です")
+	}
+
+	pubAt, err := articlestore.ParsePublishedAtForCreate(input.PublishedAt)
+	if err != nil {
+		if errors.Is(err, articlestore.ErrInvalidPublished) {
+			errs["published_at"] = append(errs["published_at"], "公開日時の形式が正しくありません")
+		} else {
+			errs["published_at"] = append(errs["published_at"], "公開日時の形式が正しくありません")
+		}
+	}
+
+	return errs, pubAt
+}
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	store, err := articlestore.Default()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
+
+	onlyPublished := r.URL.Query().Get("all") != "1"
+	list, err := store.List(time.Now().UTC(), onlyPublished)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list articles"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, list)
+}
+
+func POST(w http.ResponseWriter, r *http.Request) {
+	var input articlestore.Input
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	errs, pubAt := validateInput(input)
+	if len(errs) > 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"errors": errs})
+		return
+	}
+
+	store, err := articlestore.Default()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
+
+	created, err := store.Create(
+		strings.TrimSpace(input.Title),
+		strings.TrimSpace(input.Body),
+		pubAt,
+		time.Now().UTC(),
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create article"})
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, created)
+}
+```
+
+**5. `app/api/articles/[id]/route.go` を書き換える（全文）**
+
+```go
+package route
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"nextjs-go-wsl/internal/articlestore"
+)
+
+type validationErrors map[string][]string
+
+func writeItemJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func parseArticleID(raw string) (int64, bool) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func validateUpdateInput(input articlestore.Input) (validationErrors, bool, *time.Time) {
+	errs := validationErrors{}
+
+	title := strings.TrimSpace(input.Title)
+	if title == "" {
+		errs["title"] = append(errs["title"], "タイトルは必須です")
+	} else if utf8.RuneCountInString(title) > 100 {
+		errs["title"] = append(errs["title"], "タイトルは100文字以内で入力してください")
+	}
+
+	if strings.TrimSpace(input.Body) == "" {
+		errs["body"] = append(errs["body"], "本文は必須です")
+	}
+
+	pubAt, hasPub, err := articlestore.ParsePublishedAtForUpdate(input.PublishedAt)
+	if err != nil {
+		errs["published_at"] = append(errs["published_at"], "公開日時の形式が正しくありません")
+	}
+
+	return errs, hasPub, pubAt
+}
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseArticleID(r.PathValue("id"))
+	if !ok {
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+
+	store, err := articlestore.Default()
+	if err != nil {
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
+
+	onlyPublished := r.URL.Query().Get("all") != "1"
+	article, err := store.Find(id, time.Now().UTC(), onlyPublished)
+	if err != nil {
+		if errors.Is(err, articlestore.ErrNotFound) {
+			writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+			return
+		}
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to get article"})
+		return
+	}
+
+	writeItemJSON(w, http.StatusOK, article)
+}
+
+func PUT(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseArticleID(r.PathValue("id"))
+	if !ok {
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+
+	var input articlestore.Input
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeItemJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	errs, hasPub, pubAt := validateUpdateInput(input)
+	if len(errs) > 0 {
+		writeItemJSON(w, http.StatusUnprocessableEntity, map[string]any{"errors": errs})
+		return
+	}
+
+	store, err := articlestore.Default()
+	if err != nil {
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
+
+	updated, err := store.Update(
+		id,
+		strings.TrimSpace(input.Title),
+		strings.TrimSpace(input.Body),
+		hasPub,
+		pubAt,
+		time.Now().UTC(),
+	)
+	if err != nil {
+		if errors.Is(err, articlestore.ErrNotFound) {
+			writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+			return
+		}
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update article"})
+		return
+	}
+
+	writeItemJSON(w, http.StatusOK, updated)
+}
+
+func DELETE(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseArticleID(r.PathValue("id"))
+	if !ok {
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+
+	store, err := articlestore.Default()
+	if err != nil {
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to open database"})
+		return
+	}
+
+	if err := store.Delete(id); err != nil {
+		if errors.Is(err, articlestore.ErrNotFound) {
+			writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+			return
+		}
+		writeItemJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete article"})
+		return
+	}
+
+	writeItemJSON(w, http.StatusOK, map[string]string{"deleted": strconv.FormatInt(id, 10)})
+}
+```
+
+**6. `lib/articles.ts` を書き換える（全文）**
+
+```ts
+export type Article = {
+  id: number;
+  title: string;
+  body: string;
+  published_at: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+function getBaseUrl(): string {
+  const configured = process.env.API_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  return "http://localhost:3000";
+}
+
+export async function fetchArticles(options?: { all?: boolean }): Promise<Article[]> {
+  const query = options?.all ? "?all=1" : "";
+  const url = `${getBaseUrl()}/api/articles${query}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch articles: ${res.status}`);
+  }
+  const data = (await res.json()) as Article[] | null;
+  return Array.isArray(data) ? data : [];
+}
+
+export async function fetchArticle(id: number, options?: { all?: boolean }): Promise<Article | null> {
+  if (!Number.isInteger(id) || id <= 0) {
+    return null;
+  }
+  const query = options?.all ? "?all=1" : "";
+  const url = `${getBaseUrl()}/api/articles/${id}${query}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (res.status === 404) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to fetch article ${id}: ${res.status}`);
+  }
+  return (await res.json()) as Article;
+}
+```
+
+**7. 画面を作る・書き換える（全文）**
+
+`app/articles/page.tsx`（公開済み一覧）
+
+```tsx
+import Link from "next/link";
+import { connection } from "next/server";
+import { Suspense } from "react";
+
+import { fetchArticles } from "@/lib/articles";
+
+export const metadata = {
+  title: "記事一覧",
+};
+
+async function PublishedArticlesList() {
+  await connection();
+  const articles = await fetchArticles();
+  const longBodyCount = articles.filter(
+    (article) => [...article.body].length >= 30
+  ).length;
+
+  return (
+    <>
+      <p className="mb-4 text-sm text-gray-700">本文30文字以上の記事：{longBodyCount}件</p>
+      {articles.length === 0 ? (
+        <p>記事なし</p>
+      ) : (
+        <ul className="list-disc pl-6">
+          {articles.map((article) => (
+            <li key={article.id}>
+              <Link href={`/articles/${article.id}`} className="text-blue-600 underline">
+                {article.title}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+export default function ArticlesIndexPage() {
+  return (
+    <>
+      <h1 className="mb-4 text-2xl font-bold">記事一覧</h1>
+      <div className="mb-4 flex gap-4">
+        <Link href="/articles/new" className="text-blue-600 underline">
+          記事を作成する
+        </Link>
+        <Link href="/articles/admin" className="text-blue-600 underline">
+          管理一覧
+        </Link>
+      </div>
+      <Suspense fallback={<p>読み込み中...</p>}>
+        <PublishedArticlesList />
+      </Suspense>
+    </>
+  );
+}
+```
+
+`app/articles/[id]/page.tsx`（詳細）
+
+```tsx
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { Suspense } from "react";
+
+import Card from "@/components/Card";
+import { fetchArticle } from "@/lib/articles";
+
+interface ArticlesShowPageProps {
+  params: Promise<{
+    id: string;
+  }>;
+}
+
+async function ArticleDetail({ params }: ArticlesShowPageProps) {
+  await connection();
+  const { id } = await params;
+  const numericId = Number(id);
+
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(numericId) || numericId <= 0) {
+    notFound();
+  }
+
+  const article = await fetchArticle(numericId);
+  if (!article) {
+    notFound();
+  }
+
+  return (
+    <>
+      <Card title={article.title}>
+        <p>{article.body}</p>
+      </Card>
+      <p className="mt-4 flex gap-4">
+        <Link href="/articles" className="text-blue-600 underline">
+          一覧へ戻る
+        </Link>
+        <Link href={`/articles/${article.id}/edit`} className="text-blue-600 underline">
+          編集する
+        </Link>
+      </p>
+    </>
+  );
+}
+
+export default function ArticlesShowPage(props: ArticlesShowPageProps) {
+  return (
+    <Suspense fallback={<p>読み込み中...</p>}>
+      <ArticleDetail params={props.params} />
+    </Suspense>
+  );
+}
+```
+
+`app/articles/admin/page.tsx`（新規。管理一覧）
+
+```tsx
+import Link from "next/link";
+import { connection } from "next/server";
+import { Suspense } from "react";
+import { fetchArticles, type Article } from "@/lib/articles";
+export const metadata = { title: "記事管理一覧" };
+function getStatus(pub: string | null, nowMs: number) {
+  if (!pub) return { label: "未公開", cls: "bg-gray-200 text-gray-800" };
+  const ms = Date.parse(pub);
+  if (Number.isNaN(ms) || ms > nowMs) return { label: "公開予定", cls: "bg-amber-100 text-amber-900" };
+  return { label: "公開中", cls: "bg-emerald-100 text-emerald-900" };
+}
+function fmtDate(pub: string | null): string {
+  if (!pub) return "-";
+  const d = new Date(pub);
+  return Number.isNaN(d.getTime()) ? pub : d.toLocaleString("ja-JP");
+}
+async function loadAdminData() {
+  await connection();
+  const list: Article[] = await fetchArticles({ all: true });
+  return { list, nowMs: Date.now() };
+}
+async function AdminTable() {
+  const { list, nowMs } = await loadAdminData();
+  if (list.length === 0) return <p>記事なし</p>;
+  return (<table className="w-full border-collapse border border-gray-300 text-left text-sm"><thead><tr className="bg-gray-100"><th className="border border-gray-300 px-3 py-2">ID</th><th className="border border-gray-300 px-3 py-2">タイトル</th><th className="border border-gray-300 px-3 py-2">状態</th><th className="border border-gray-300 px-3 py-2">公開日時</th><th className="border border-gray-300 px-3 py-2">操作</th></tr></thead><tbody>{list.map((a) => { const st = getStatus(a.published_at, nowMs); return (<tr key={a.id}><td className="border border-gray-300 px-3 py-2">{a.id}</td><td className="border border-gray-300 px-3 py-2">{a.title}</td><td className="border border-gray-300 px-3 py-2"><span className={`inline-block rounded px-2 py-0.5 text-xs font-semibold ${st.cls}`}>{st.label}</span></td><td className="border border-gray-300 px-3 py-2">{fmtDate(a.published_at)}</td><td className="border border-gray-300 px-3 py-2"><Link href={`/articles/${a.id}/edit`} className="text-blue-600 underline">編集</Link></td></tr>); })}</tbody></table>);
+}
+export default function ArticlesAdminPage() {
+  return (<><h1 className="mb-4 text-2xl font-bold">記事管理一覧</h1><div className="mb-4 flex gap-4"><Link href="/articles" className="text-blue-600 underline">公開一覧へ戻る</Link><Link href="/articles/new" className="text-blue-600 underline">記事を作成する</Link></div><Suspense fallback={<p>読み込み中...</p>}><AdminTable /></Suspense></>);
+}
+```
+
+`app/articles/new/ArticleForm.tsx`（公開日時の欄を追加）
+
+```tsx
+"use client";
+import { useState, type FormEvent } from "react";
+type FieldErrors = { title?: string[]; body?: string[]; published_at?: string[] };
+function toIsoOrNull(v: string): string | null { const t = v.trim(); if (!t) return null; const d = new Date(t); return Number.isNaN(d.getTime()) ? t : d.toISOString(); }
+export default function ArticleForm() {
+  const [values, setValues] = useState({ title: "", body: "", publishedAt: "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [pending, setPending] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [failure, setFailure] = useState("");
+  const errorList = Object.values(errors).flat();
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault(); setPending(true); setFailure("");
+    try {
+      const r = await fetch("/api/articles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: values.title, body: values.body, published_at: toIsoOrNull(values.publishedAt) }) });
+      if (r.status === 422) { const d = (await r.json()) as { errors: FieldErrors }; setErrors(d.errors); return; }
+      if (!r.ok) { setFailure("保存に失敗しました"); return; }
+      setErrors({}); setSaved(true);
+    } catch { setFailure("通信に失敗しました"); } finally { setPending(false); }
+  }
+  if (saved) return <p>記事を保存しました</p>;
+  return (<>
+    {errorList.length > 0 && (<div className="mb-4 rounded-lg border border-red-600 bg-red-50 p-4 text-red-700"><p>入力内容に {errorList.length} 件のエラーがあります。</p><ul className="mt-2 list-disc pl-5">{errorList.map((err) => (<li key={err}>{err}</li>))}</ul></div>)}
+    {failure && <p className="mb-4 text-red-700">{failure}</p>}
+    <form onSubmit={handleSubmit} noValidate>
+      <div className="mb-4"><label htmlFor="title" className="mb-1 block font-bold">タイトル</label><input type="text" id="title" name="title" value={values.title} onChange={(e) => setValues({ ...values, title: e.target.value })} aria-invalid={errors.title ? true : undefined} className="w-full rounded border px-2 py-1" />{errors.title?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <div className="mb-4"><label htmlFor="body" className="mb-1 block font-bold">本文</label><textarea id="body" name="body" rows={6} value={values.body} onChange={(e) => setValues({ ...values, body: e.target.value })} aria-invalid={errors.body ? true : undefined} className="w-full rounded border px-2 py-1" />{errors.body?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <div className="mb-4"><label htmlFor="published_at" className="mb-1 block font-bold">公開日時</label><input type="datetime-local" id="published_at" name="published_at" value={values.publishedAt} onChange={(e) => setValues({ ...values, publishedAt: e.target.value })} aria-invalid={errors.published_at ? true : undefined} className="rounded border px-2 py-1" />{errors.published_at?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <button type="submit" disabled={pending} className="rounded bg-black px-4 py-2 text-white disabled:opacity-50">{pending ? "保存中..." : "保存する"}</button>
+    </form>
+  </>);
+}
+```
+
+`app/articles/[id]/edit/page.tsx`（新規。編集画面）
+
+```tsx
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { Suspense } from "react";
+import { fetchArticle } from "@/lib/articles";
+import EditForm from "./EditForm";
+export const metadata = { title: "記事編集" };
+async function EditContent({ params }: { params: Promise<{ id: string }> }) {
+  await connection();
+  const { id } = await params;
+  const n = Number(id);
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(n) || n <= 0) notFound();
+  const article = await fetchArticle(n, { all: true });
+  if (!article) notFound();
+  return (<><h1 className="mb-4 text-2xl font-bold">記事編集（#{article.id}）</h1><EditForm article={article} /><p className="mt-4 flex gap-4"><Link href="/articles/admin" className="text-blue-600 underline">管理一覧へ戻る</Link><Link href="/articles" className="text-blue-600 underline">公開一覧へ戻る</Link></p></>);
+}
+export default function ArticlesEditPage(props: { params: Promise<{ id: string }> }) {
+  return (<Suspense fallback={<p>読み込み中...</p>}><EditContent params={props.params} /></Suspense>);
+}
+```
+
+`app/articles/[id]/edit/EditForm.tsx`（新規。更新と削除）
+
+```tsx
+"use client";
+import { useRouter } from "next/navigation";
+import { useState, type FormEvent } from "react";
+import type { Article } from "@/lib/articles";
+type FieldErrors = { title?: string[]; body?: string[]; published_at?: string[] };
+function toLocalInput(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function toIsoOrNull(v: string): string | null {
+  const t = v.trim();
+  if (!t) return null;
+  const d = new Date(t);
+  return Number.isNaN(d.getTime()) ? t : d.toISOString();
+}
+export default function EditForm({ article }: { article: Article }) {
+  const router = useRouter();
+  const [values, setValues] = useState({ title: article.title, body: article.body, publishedAt: toLocalInput(article.published_at) });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [pending, setPending] = useState(false);
+  const [savedMsg, setSavedMsg] = useState("");
+  const [failure, setFailure] = useState("");
+  const errorList = Object.values(errors).flat();
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault(); setPending(true); setFailure(""); setSavedMsg("");
+    try {
+      const r = await fetch(`/api/articles/${article.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: values.title, body: values.body, published_at: toIsoOrNull(values.publishedAt) }) });
+      if (r.status === 422) { const d = (await r.json()) as { errors: FieldErrors }; setErrors(d.errors); return; }
+      if (!r.ok) { setFailure("更新に失敗しました"); return; }
+      const updated = (await r.json()) as Article;
+      setValues({ title: updated.title, body: updated.body, publishedAt: toLocalInput(updated.published_at) });
+      setErrors({}); setSavedMsg("記事を更新しました"); router.refresh();
+    } catch { setFailure("通信に失敗しました"); } finally { setPending(false); }
+  }
+  async function handleDelete() {
+    setPending(true); setFailure("");
+    try {
+      const r = await fetch(`/api/articles/${article.id}`, { method: "DELETE" });
+      if (!r.ok) { setFailure("削除に失敗しました"); setPending(false); return; }
+      router.push("/articles/admin"); router.refresh();
+    } catch { setFailure("通信に失敗しました"); setPending(false); }
+  }
+  return (<>
+    {savedMsg && <p className="mb-4 rounded border border-emerald-600 bg-emerald-50 p-3 text-emerald-900">{savedMsg}</p>}
+    {errorList.length > 0 && (<div className="mb-4 rounded-lg border border-red-600 bg-red-50 p-4 text-red-700"><p>入力内容に {errorList.length} 件のエラーがあります。</p><ul className="mt-2 list-disc pl-5">{errorList.map((err) => (<li key={err}>{err}</li>))}</ul></div>)}
+    {failure && <p className="mb-4 text-red-700">{failure}</p>}
+    <form onSubmit={handleSubmit} noValidate>
+      <div className="mb-4"><label htmlFor="title" className="mb-1 block font-bold">タイトル</label><input type="text" id="title" name="title" value={values.title} onChange={(e) => setValues({ ...values, title: e.target.value })} aria-invalid={errors.title ? true : undefined} className="w-full rounded border px-2 py-1" />{errors.title?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <div className="mb-4"><label htmlFor="body" className="mb-1 block font-bold">本文</label><textarea id="body" name="body" rows={6} value={values.body} onChange={(e) => setValues({ ...values, body: e.target.value })} aria-invalid={errors.body ? true : undefined} className="w-full rounded border px-2 py-1" />{errors.body?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <div className="mb-4"><label htmlFor="published_at" className="mb-1 block font-bold">公開日時</label><input type="datetime-local" id="published_at" name="published_at" value={values.publishedAt} onChange={(e) => setValues({ ...values, publishedAt: e.target.value })} aria-invalid={errors.published_at ? true : undefined} className="rounded border px-2 py-1" />{errors.published_at?.map((err) => (<p key={err} className="mt-1 text-sm text-red-700">{err}</p>))}</div>
+      <div className="flex items-center gap-4"><button type="submit" disabled={pending} className="rounded bg-black px-4 py-2 text-white disabled:opacity-50">{pending ? "処理中..." : "更新する"}</button><button type="button" onClick={handleDelete} disabled={pending} className="rounded border border-red-700 px-4 py-2 text-red-700 disabled:opacity-50">削除する</button></div>
+    </form>
+  </>);
+}
+```
+
+**8. テスト・静的解析・ビルドを確認する**
+
+```bash
+gofmt -l .
+go vet ./...
+go test ./...
+pnpm run lint
+pnpm run build
+```
+
+すべてエラーなく終われば成功（ビルドでは `✓ goRoutes` の実験的機能の表示が出る）。`gofmt -l .` は、何も表示されなければ整形済み。
+
+**9. 開発サーバーを起動して `curl` で確認する**
+
+```bash
+pnpm run dev
+```
+
+別のターミナルで、次を実行する。
+
+```bash
+# 1. 空の一覧
+curl -sS http://localhost:3000/api/articles
+
+# 2. 空送信と不正な日時 → 422（id と created_at を混ぜても無視される）
+curl -sS -w "\n%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{"title":"","body":"","published_at":"invalid-date","id":999,"created_at":1}' http://localhost:3000/api/articles
+
+# 3. 未公開・公開済み・公開予定の3件を作成
+curl -sS -X POST -H "Content-Type: application/json" -d '{"title":"下書き記事","body":"下書き本文"}' http://localhost:3000/api/articles
+curl -sS -X POST -H "Content-Type: application/json" -d '{"title":"公開記事","body":"公開本文123456789012345678901234567890","published_at":"2026-01-01T00:00:00Z"}' http://localhost:3000/api/articles
+curl -sS -X POST -H "Content-Type: application/json" -d '{"title":"未来記事","body":"未来本文","published_at":"2099-01-01T00:00:00Z"}' http://localhost:3000/api/articles
+
+# 4. 公開済みだけ / 全件
+curl -sS http://localhost:3000/api/articles
+curl -sS "http://localhost:3000/api/articles?all=1"
+
+# 5. 公開日時を null にして更新 → 未公開に戻り、公開一覧から消える
+curl -sS -X PUT -H "Content-Type: application/json" -d '{"title":"公開記事更新","body":"公開本文123456789012345678901234567890","published_at":null}' http://localhost:3000/api/articles/2
+curl -sS http://localhost:3000/api/articles
+
+# 6. 画面
+curl -sS -o /dev/null -w "admin:%{http_code} " http://localhost:3000/articles/admin
+curl -sS -o /dev/null -w "new:%{http_code} " http://localhost:3000/articles/new
+curl -sS -o /dev/null -w "show2:%{http_code} " http://localhost:3000/articles/2
+curl -sS -o /dev/null -w "edit2:%{http_code}\n" http://localhost:3000/articles/2/edit
+
+# 7. 削除
+curl -sS -X DELETE http://localhost:3000/api/articles/1
+curl -sS -X DELETE http://localhost:3000/api/articles/2
+curl -sS -X DELETE http://localhost:3000/api/articles/3
+curl -sS http://localhost:3000/api/articles
+```
+
+期待する結果は、次のとおり。
+
+- 1：`[]`
+- 2：`422`（`{"errors":{"body":["本文は必須です"],"published_at":["公開日時の形式が正しくありません"],"title":["タイトルは必須です"]}}`）
+- 3：`id` が 1・2・3 の記事が返る（`published_at` は `null`、2026-01-01、2099-01-01。`id` や `created_at` は、送った値ではなく採番と現在時刻）
+- 4：公開済みだけの一覧は `id` 2 の1件、`?all=1` は 3・2・1 の3件
+- 5：更新後の `published_at` が `null`、続く公開一覧は `[]`
+- 6：すべて `200`（`/articles/2` は、この時点で未公開だが、Suspense で中身を流すため、ステータスは 200 のまま。記事の有無は、画面の中身で確認する）
+- 7：`{"deleted":"1"}`、`{"deleted":"2"}`、`{"deleted":"3"}` のあと、`[]`
+
+**10. ブラウザで確認する**
+
+- `http://localhost:3000/articles/new` で、下書き（公開日時なし）・公開済み・公開予定の3件を作る
+- `/articles` に、公開済みの記事だけが並ぶ
+- `/articles/[id]` で、公開済みの記事が表示される
+- `/articles/admin` に、「未公開」「公開中」「公開予定」のバッジが付いた全件が並ぶ
+- `/articles/[id]/edit` で、更新と削除ができる。更新後も公開日時が保たれ、欄を空にして保存すると「未公開」になる
+
+**11. 開発サーバーを止め、確認用のデータを消す**
+
+`Ctrl+C` で止める。止まらないときは、`ss -ltnp` で `:3000` を握っているプロセスの PID を確認して `kill` する（`next-server` の子プロセスが残ることがあるので、解放を確認する）。確認で作った記事が入った `data/app.db` は、削除しておく。
 
 ---
 
