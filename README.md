@@ -6,7 +6,7 @@ Next.js 16.5 の実験的機能「Go Route Handlers（`route.go`）」を WSL �
 - 参考：[route.go（公式ドキュメント）](https://nextjs.org/docs/app/api-reference/file-conventions/route-go)
 - 姉妹リポジトリ：[nextjs-wsl](https://github.com/stangler/nextjs-wsl)（同じ Next.js を TypeScript だけで進めたもの）
 - 学習の進め方：ダッシュボードのモジュール順に、1日1時間ペースを目安
-- 進捗サマリ：**1 / 14 モジュール完了**（フェーズ1 進行中）
+- 進捗サマリ：**2 / 14 モジュール完了**（フェーズ1 進行中）
 
 ---
 
@@ -204,6 +204,236 @@ curl -s -i http://127.0.0.1:3000/api/users
 | 開発サーバー | `laravel dev` | `pnpm run dev` |
 | 設定 | `go.mod` など | `experimental.goRoutes`、Go 1.24 以上 |
 | 状態 | ベータ版 | 実験的機能 |
+
+### 2. ルーティング — 2026-12-09 ✅ 完了
+
+**やったこと**
+
+- 他のフレームワークの「`Route::resource` で記事 CRUD の 7 ルート → `route:list` で確認」に当たる課題を、`route.go` で実装
+- `app/api/articles/route.go` に `GET`（一覧）と `POST`（作成）を実装
+- `app/api/articles/[id]/route.go` に `GET`（詳細）、`PUT`（更新）、`DELETE`（削除）を実装
+- 記事は `id`・`title`・`body` を持つ `Article` 構造体で、データはメモリ上のスライスに持ち、`sync.Mutex` で保護
+- 動的セグメント `[id]` の値は `r.PathValue("id")` で取得
+- 存在しない id は `404` と `{"error":"article not found"}` を返す
+- `pnpm run dev` を起動し、`curl` で 5 つのエンドポイントと 404 を確認（一覧 200、作成 201、詳細 200、更新 200、削除 200、存在しない id 404）
+
+**他フレームワークとの違いメモ**
+
+- **ルートの定義はファイル配置そのもの**。Laravel の `Route::resource` のようなルート定義ファイルは無く、`app/api/articles/route.go` が `/api/articles`、`app/api/articles/[id]/route.go` が `/api/articles/:id` になる
+- **HTTP メソッドは関数名で決まる**。`GET`、`POST`、`PUT`、`DELETE` の名前の関数を書くと、そのメソッドのハンドラとして振り分けられる（`route.ts` の `export function GET` と同じ考え方）
+- Laravel の 7 ルート（index / create / store / show / edit / update / destroy）のうち、**API になるのは 5 つだけ**。`create` と `edit` はフォームを表示する画面なので、Next.js では `page.tsx` 側で作る
+- 動的セグメントの値は、Go では `r.PathValue("id")`、`route.ts` では `params` から取る
+- `route:list` に当たるコマンドは無く、`curl` で叩いて確かめる
+- エラーの JSON は自分で組み立てて返す。`404` などのステータスも `w.WriteHeader` で明示する
+
+**フレームワーク比較（ルーティング）**
+
+| 項目 | Laravel Go | Next.js + Go |
+| --- | --- | --- |
+| ルートの決め方 | ルート定義（resource など） | ファイル配置（`route.go`） |
+| 動的な値 | ルートパラメータ | `[id]` ディレクトリ + `r.PathValue("id")` |
+| メソッドの振り分け | ルート定義でメソッドを指定 | `GET` / `POST` / `PUT` / `DELETE` の関数名 |
+| 作成・編集フォーム | ルートとビューが必要 | `page.tsx`（Go では書けない） |
+| ルート一覧の確認 | ルート一覧コマンド | 無し（`curl` で確認） |
+
+**つまずいた点・注意点**
+
+- `route.go` と `[id]/route.go` は別のディレクトリ（別パッケージ）で、記事データの変数もそれぞれ別になっている（`articles` と `itemArticles`）。そのため、`POST` で作った記事は `GET /api/articles/:id` では見えず、`PUT` / `DELETE` の結果も一覧に反映されない。今回の `curl` 確認では、この共有の有無までは見ていない
+- データを両方で共有するには、共通の保存先を別パッケージに切り出す必要がある。ただし、外部パッケージの扱いには `go.mod` と事前の `go get` が必要なので、学習用としては、まずメモリ上の保持のまま進めた
+- `package route` と、`main` 関数を書かない決まりは、モジュール1と同じ
+- 開発サーバーは、確認後に止めておく（`:3000` が残らないようにする）
+
+#### 手を動かす課題：記事 CRUD の API を `route.go` で作る
+
+**1. `app/api/articles/route.go` を作る**
+
+```go
+package route
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"sync"
+)
+
+type Article struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type articleInput struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+var (
+	articlesMu sync.Mutex
+	nextID     = 3
+	articles   = []Article{
+		{ID: "1", Title: "First Article", Body: "Hello from Go route handler"},
+		{ID: "2", Title: "Second Article", Body: "Routing module practice"},
+	}
+)
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	articlesMu.Lock()
+	snapshot := make([]Article, len(articles))
+	copy(snapshot, articles)
+	articlesMu.Unlock()
+
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func POST(w http.ResponseWriter, r *http.Request) {
+	var input articleInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	articlesMu.Lock()
+	id := strconv.Itoa(nextID)
+	nextID++
+	created := Article{ID: id, Title: input.Title, Body: input.Body}
+	articles = append(articles, created)
+	articlesMu.Unlock()
+
+	writeJSON(w, http.StatusCreated, created)
+}
+```
+
+**2. `app/api/articles/[id]/route.go` を作る**
+
+```go
+package route
+
+import (
+	"encoding/json"
+	"net/http"
+	"sync"
+)
+
+type Article struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type articleInput struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+var (
+	itemMu       sync.Mutex
+	itemArticles = []Article{
+		{ID: "1", Title: "First Article", Body: "Hello from Go route handler"},
+		{ID: "2", Title: "Second Article", Body: "Routing module practice"},
+	}
+)
+
+func writeItemJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func findArticleIndexLocked(id string) int {
+	for i, a := range itemArticles {
+		if a.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	itemMu.Lock()
+	idx := findArticleIndexLocked(id)
+	if idx == -1 {
+		itemMu.Unlock()
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+	article := itemArticles[idx]
+	itemMu.Unlock()
+
+	writeItemJSON(w, http.StatusOK, article)
+}
+
+func PUT(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	var input articleInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeItemJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	itemMu.Lock()
+	idx := findArticleIndexLocked(id)
+	if idx == -1 {
+		itemMu.Unlock()
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+	itemArticles[idx].Title = input.Title
+	itemArticles[idx].Body = input.Body
+	updated := itemArticles[idx]
+	itemMu.Unlock()
+
+	writeItemJSON(w, http.StatusOK, updated)
+}
+
+func DELETE(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	itemMu.Lock()
+	idx := findArticleIndexLocked(id)
+	if idx == -1 {
+		itemMu.Unlock()
+		writeItemJSON(w, http.StatusNotFound, map[string]string{"error": "article not found"})
+		return
+	}
+	itemArticles = append(itemArticles[:idx], itemArticles[idx+1:]...)
+	itemMu.Unlock()
+
+	writeItemJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+```
+
+**3. 開発サーバーを起動する**
+
+```bash
+pnpm run dev
+```
+
+**4. 5 つのエンドポイントと 404 を `curl` で確認する**
+
+```bash
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" http://localhost:3000/api/articles
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d '{"title":"Third Article","body":"Created via POST"}'
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" http://localhost:3000/api/articles/1
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X PUT http://localhost:3000/api/articles/1 -H 'Content-Type: application/json' -d '{"title":"Updated Article","body":"Updated via PUT"}'
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X DELETE http://localhost:3000/api/articles/1
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" http://localhost:3000/api/articles/999
+```
+
+期待する結果は、一覧 `200`、作成 `201`（`{"id":"3",...}`）、詳細 `200`、更新 `200`、削除 `200`（`{"deleted":"1"}`）、存在しない id `404`（`{"error":"article not found"}`）。
+
+**5. 開発サーバーを止める**
+
+`Ctrl+C` で止める。
 
 ---
 
