@@ -6,7 +6,7 @@ Next.js 16.5 の実験的機能「Go Route Handlers（`route.go`）」を WSL �
 - 参考：[route.go（公式ドキュメント）](https://nextjs.org/docs/app/api-reference/file-conventions/route-go)
 - 姉妹リポジトリ：[nextjs-wsl](https://github.com/stangler/nextjs-wsl)（同じ Next.js を TypeScript だけで進めたもの）
 - 学習の進め方：ダッシュボードのモジュール順に、1日1時間ペースを目安
-- 進捗サマリ：**3 / 14 モジュール完了**（フェーズ1 進行中）
+- 進捗サマリ：**4 / 14 モジュール完了**（フェーズ1 進行中）
 
 ---
 
@@ -646,6 +646,407 @@ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles/99
 ```
 
 期待する結果は、`/articles` が `200` で記事 3 件のリンクとヘッダー・フッターがあること、`/articles/1` が `200` でエスケープなし（`<strong>` がタグのまま）とエスケープ表示（`&lt;strong&gt;`）の両方があること、`/articles/99` が `404`。
+
+**8. 開発サーバーを止める**
+
+`Ctrl+C` で止める。止まらないときは、`ss -ltnp` で `:3000` を握っているプロセスの PID を確認して `kill` する。
+
+### 4. バリデーションとフォーム — 2026-12-09 ✅ 完了
+
+**やったこと**
+
+- 他のフレームワークの「記事作成フォームを作り、入力を検証して、エラーを表示する」課題に当たる課題を、**検証は Go（`route.go`）、画面は TypeScript の Client Component** で実装
+- `app/api/articles/route.go` の `POST` に、`validateArticle` 関数を追加（全文を書き換え）
+  - `title`：必須（空白だけも不可）、最大 100 文字。文字数は、バイトではなく `utf8.RuneCountInString` で数える
+  - `body`：必須（空白だけも不可）
+  - 失敗時は HTTP `422` と `{"errors":{"title":["..."],"body":["..."]}}`。メッセージは日本語（「タイトルは必須です」「タイトルは100文字以内で入力してください」「本文は必須です」）
+  - 検証に通ったら、前後の空白を `strings.TrimSpace` で削った値を保存して `201`
+- `app/articles/new/ArticleForm.tsx`（Client Component）を作成
+  - 入力値は `useState` で保持。項目ごとのエラーと、ページ上部のエラー一覧を表示
+  - `<form noValidate>` でブラウザの検証を止め、Go 側の検証結果だけを表示する
+  - `fetch("/api/articles", { method: "POST" })` で送信。`422` なら `errors` を state に入れ、それ以外の失敗は「保存に失敗しました」、通信エラーは「通信に失敗しました」
+  - 成功したら「記事を保存しました」を表示
+- `app/articles/new/page.tsx`（`/articles/new`）を作成し、`app/articles/page.tsx` に「記事を作成する」リンクを追加
+- 保存は、これまでどおりメモリ上のスライスへの追加のまま。`app/api/users/` と `app/api/articles/[id]/` は触っていない
+- 確認：型チェックとビルド → `pnpm run dev` → `curl` で 6 ケースと `GET /articles/new`（200）→ 開発サーバーを停止
+  - 空送信 `422`（title と body の両方）、101 文字 `422`、100 文字 `201`、通常の値 `201`、日本語 100 文字 `201`、日本語 101 文字 `422`
+- ブラウザでは `/articles/new` の表示と、通常の入力で「記事を保存しました」が出ることを確認。空送信や 101 文字以上の `422` 表示は、`curl` の結果とフォームの実装で確認した（ブラウザでの4パターンの目視までは記録していない）
+
+**他フレームワークとの違いメモ**
+
+- **検証は API 側（Go）に書き、画面側には検証ルールを持たない**。画面は、`422` で返ってきた `errors` をそのまま表示するだけ。ルールを変えるときは、Go だけを直せばよい
+- **フォームは Client Component（`"use client"`）が必要**。入力値の保持（`useState`）、`onSubmit`、`fetch` はブラウザ側で動くため。`page.tsx` は Server Component のまま、フォーム部分だけを別ファイルに切り出す
+- **「入力値を残したまま、エラーを表示する」仕組みは自前**。Laravel の `old()` や `$errors` のような仕組みは無く、`useState` で入力値とエラーを持つ
+- `422` の JSON は、Laravel の `validate()`（JSON リクエストのとき）の `errors` と近い形にした（項目名 → メッセージの配列）。ただし、この形は Next.js や Go の決まりではなく、**自分で決めた約束**
+- **文字数は `utf8.RuneCountInString` で数える**。Go の `len()` はバイト数なので、日本語は 1 文字が 3 バイトになり、100 文字の日本語が 300 と数えられてしまう。`curl` で、日本語 100 文字が `201`、101 文字が `422` になることを確認した
+- 検証のメッセージは、Go の側で日本語を書いて返す（言語ファイルのような仕組みは無い）
+- `noValidate` を付けないと、`required` などのブラウザ標準の検証が先に動く。Go 側の検証結果を見たいので、止めている
+
+**フレームワーク比較（バリデーションとフォーム）**
+
+| 項目 | Laravel（参考） | Next.js + Go |
+| --- | --- | --- |
+| 検証を書く場所 | コントローラの `validate()` や FormRequest | `route.go` の `validateArticle`（Go） |
+| 失敗時の応答 | JSON リクエストなら `422` と `errors` | `422` と `errors`（自分で組み立てる） |
+| ルールの書き方 | `'title' => 'required\|max:100'` のような宣言 | `if` と `strings.TrimSpace`、`utf8.RuneCountInString` で書く |
+| 文字数の数え方 | `max` は文字数 | `RuneCountInString`（`len` はバイト） |
+| フォーム画面 | Blade / Inertia | TSX の Client Component（`useState` + `fetch`） |
+| 入力値の保持・エラー表示 | `old()` / `$errors` | `useState` で自前 |
+| ブラウザ標準の検証 | `novalidate` を付ければ止まる | `noValidate` を付ける（同じ） |
+
+**つまずいた点・注意点**
+
+- Go の `map` を JSON にすると、キーの並びは**名前順**になる。空送信の `422` は、`title` ではなく `body` が先に出る（`{"errors":{"body":[...],"title":[...]}}`）。画面側は項目名で引くので影響しない
+- 空白だけの入力（スペースや全角スペース）も「必須です」にするため、検証の前に `strings.TrimSpace` を通している。保存する値も、空白を削ったものになる
+- 不正な JSON が送られたときは、`422` ではなく `400` と `{"error":"invalid JSON body"}` を返す（モジュール2から変わらない）
+- 保存はメモリ上のスライスなので、**開発サーバーを再起動すると消える**。また、画面の一覧（`lib/articles.ts`）とは**つながっていない**ため、フォームで保存した記事は `/articles` には出ない。`curl` で `GET /api/articles` を叩くと見える
+- モジュール2の注意点（`articles` と `itemArticles` が別変数で共有されていない）は、今回 `[id]/route.go` を触っていないので、そのまま残っている。`POST` で作った記事は `GET /api/articles/:id` では見えない
+- `ArticleForm` は、保存に成功すると「記事を保存しました」の表示に切り替わる。続けて作成するには、ページを開き直す
+- `pnpm run build` で `✓ goRoutes` の実験的機能の警告が出る（エラーではない）
+
+#### 手を動かす課題：Go で検証する記事作成フォームを作る
+
+**1. `app/api/articles/route.go` を書き換える（全文）**
+
+```go
+package route
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+type Article struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type articleInput struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type validationErrors map[string][]string
+
+var (
+	articlesMu sync.Mutex
+	nextID     = 3
+	articles   = []Article{
+		{ID: "1", Title: "First Article", Body: "Hello from Go route handler"},
+		{ID: "2", Title: "Second Article", Body: "Routing module practice"},
+	}
+)
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// validateArticle checks the input and returns messages per field.
+// Length is counted in characters (runes), not bytes.
+func validateArticle(input articleInput) validationErrors {
+	errs := validationErrors{}
+
+	title := strings.TrimSpace(input.Title)
+	if title == "" {
+		errs["title"] = append(errs["title"], "タイトルは必須です")
+	} else if utf8.RuneCountInString(title) > 100 {
+		errs["title"] = append(errs["title"], "タイトルは100文字以内で入力してください")
+	}
+
+	if strings.TrimSpace(input.Body) == "" {
+		errs["body"] = append(errs["body"], "本文は必須です")
+	}
+
+	return errs
+}
+
+func GET(w http.ResponseWriter, r *http.Request) {
+	articlesMu.Lock()
+	snapshot := make([]Article, len(articles))
+	copy(snapshot, articles)
+	articlesMu.Unlock()
+
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func POST(w http.ResponseWriter, r *http.Request) {
+	var input articleInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	if errs := validateArticle(input); len(errs) > 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"errors": errs})
+		return
+	}
+
+	articlesMu.Lock()
+	id := strconv.Itoa(nextID)
+	nextID++
+	created := Article{
+		ID:    id,
+		Title: strings.TrimSpace(input.Title),
+		Body:  strings.TrimSpace(input.Body),
+	}
+	articles = append(articles, created)
+	articlesMu.Unlock()
+
+	writeJSON(w, http.StatusCreated, created)
+}
+```
+
+**2. `app/articles/new/ArticleForm.tsx`（フォーム本体）を作る**
+
+```tsx
+"use client";
+
+import { useState, type FormEvent } from "react";
+
+type FieldErrors = {
+  title?: string[];
+  body?: string[];
+};
+
+export default function ArticleForm() {
+  const [values, setValues] = useState({ title: "", body: "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [pending, setPending] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [failure, setFailure] = useState("");
+
+  const errorList = Object.values(errors).flat();
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPending(true);
+    setFailure("");
+
+    try {
+      const response = await fetch("/api/articles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(values),
+      });
+
+      if (response.status === 422) {
+        const data = (await response.json()) as { errors: FieldErrors };
+        setErrors(data.errors);
+        return;
+      }
+
+      if (!response.ok) {
+        setFailure("保存に失敗しました");
+        return;
+      }
+
+      setErrors({});
+      setSaved(true);
+    } catch {
+      setFailure("通信に失敗しました");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (saved) {
+    return <p>記事を保存しました</p>;
+  }
+
+  return (
+    <>
+      {errorList.length > 0 && (
+        <div className="mb-4 rounded-lg border border-red-600 bg-red-50 p-4 text-red-700">
+          <p>入力内容に {errorList.length} 件のエラーがあります。</p>
+          <ul className="mt-2 list-disc pl-5">
+            {errorList.map((error) => (
+              <li key={error}>{error}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {failure && <p className="mb-4 text-red-700">{failure}</p>}
+
+      {/* noValidate: ブラウザの検証を止めて、Go 側の検証結果を表示する */}
+      <form onSubmit={handleSubmit} noValidate>
+        <div className="mb-4">
+          <label htmlFor="title" className="mb-1 block font-bold">
+            タイトル
+          </label>
+          <input
+            type="text"
+            id="title"
+            name="title"
+            value={values.title}
+            onChange={(event) => setValues({ ...values, title: event.target.value })}
+            aria-invalid={errors.title ? true : undefined}
+            className="w-full rounded border px-2 py-1"
+          />
+          {errors.title?.map((error) => (
+            <p key={error} className="mt-1 text-sm text-red-700">
+              {error}
+            </p>
+          ))}
+        </div>
+
+        <div className="mb-4">
+          <label htmlFor="body" className="mb-1 block font-bold">
+            本文
+          </label>
+          <textarea
+            id="body"
+            name="body"
+            rows={6}
+            value={values.body}
+            onChange={(event) => setValues({ ...values, body: event.target.value })}
+            aria-invalid={errors.body ? true : undefined}
+            className="w-full rounded border px-2 py-1"
+          />
+          {errors.body?.map((error) => (
+            <p key={error} className="mt-1 text-sm text-red-700">
+              {error}
+            </p>
+          ))}
+        </div>
+
+        <button
+          type="submit"
+          disabled={pending}
+          className="rounded bg-black px-4 py-2 text-white disabled:opacity-50"
+        >
+          {pending ? "保存中..." : "保存する"}
+        </button>
+      </form>
+    </>
+  );
+}
+```
+
+**3. `app/articles/new/page.tsx`（`/articles/new`）を作る**
+
+```tsx
+import Link from "next/link";
+
+import ArticleForm from "./ArticleForm";
+
+export const metadata = {
+  title: "記事作成",
+};
+
+export default function ArticlesNewPage() {
+  return (
+    <>
+      <h1 className="mb-4 text-2xl font-bold">記事作成</h1>
+      <ArticleForm />
+      <p className="mt-4">
+        <Link href="/articles" className="text-blue-600 underline">
+          一覧へ戻る
+        </Link>
+      </p>
+    </>
+  );
+}
+```
+
+**4. `app/articles/page.tsx` に「記事を作成する」リンクを足す（全文）**
+
+```tsx
+import Link from "next/link";
+
+import { articles } from "@/lib/articles";
+
+export const metadata = {
+  title: "記事一覧",
+};
+
+export default function ArticlesIndexPage() {
+  return (
+    <>
+      <h1 className="mb-4 text-2xl font-bold">記事一覧</h1>
+      <p className="mb-4">
+        <Link href="/articles/new" className="text-blue-600 underline">
+          記事を作成する
+        </Link>
+      </p>
+      {articles.length === 0 ? (
+        <p>記事なし</p>
+      ) : (
+        <ul className="list-disc pl-6">
+          {articles.map((article) => (
+            <li key={article.id}>
+              <Link href={`/articles/${article.id}`} className="text-blue-600 underline">
+                {article.title}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+```
+
+**5. 型チェックとビルドを確認する**
+
+```bash
+pnpm exec tsc --noEmit
+pnpm run build
+```
+
+どちらもエラーなく終われば成功（ビルドでは `✓ goRoutes` の実験的機能の表示が出る）。
+
+**6. 開発サーバーを起動して `curl` で確認する**
+
+```bash
+pnpm run dev
+```
+
+別のターミナルで、次を実行する（`bash` の例）。
+
+```bash
+# 1. 空送信 → 422
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d '{"title":"","body":""}'
+
+# 2. タイトル 101 文字 → 422
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d "{\"title\":\"$(printf 'a%.0s' {1..101})\",\"body\":\"x\"}"
+
+# 3. タイトル 100 文字 → 201
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d "{\"title\":\"$(printf 'a%.0s' {1..100})\",\"body\":\"x\"}"
+
+# 4. 通常の値 → 201
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d '{"title":"テスト記事","body":"本文です"}'
+
+# 5. 日本語 100 文字 → 201
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d "{\"title\":\"$(printf 'あ%.0s' {1..100})\",\"body\":\"x\"}"
+
+# 6. 日本語 101 文字 → 422
+curl -s -w "\nHTTP_STATUS:%{http_code}\n" -X POST http://localhost:3000/api/articles -H 'Content-Type: application/json' -d "{\"title\":\"$(printf 'あ%.0s' {1..101})\",\"body\":\"x\"}"
+
+# フォーム画面
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/articles/new
+```
+
+期待する結果は、次のとおり。
+
+- 1：`422`（`{"errors":{"body":["本文は必須です"],"title":["タイトルは必須です"]}}`）
+- 2：`422`（`{"errors":{"title":["タイトルは100文字以内で入力してください"]}}`）
+- 3：`201`、4：`201`、5：`201`
+- 6：`422`（2 と同じメッセージ）
+- `/articles/new`：`200`
+
+**7. ブラウザで `http://localhost:3000/articles/new` を開いて確認する**
+
+- 空のまま「保存する」→ ページ上部に「入力内容に 2 件のエラーがあります。」と、項目ごとのエラーが出る
+- タイトルを 101 文字以上にして送信 → 「タイトルは100文字以内で入力してください」が出て、入力した内容は消えない
+- タイトルと本文を入れて送信 → 「記事を保存しました」が出る
 
 **8. 開発サーバーを止める**
 
